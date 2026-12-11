@@ -12,6 +12,8 @@
 [![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
+![Cloudflare AI Chat: a model answer with a rendered code block, headings and a list](docs/screenshot.avif)
+
 A simple chat application with **Cloudflare Workers** + **Workers AI** and a React frontend (Vite). Supports multiple text and image generation models.
 
 ## Features
@@ -145,6 +147,17 @@ wrangler secret put CLOUDFLARE_ACCOUNT_ID
 ```
 
 The API token needs Workers AI read access. If these values are missing or the catalog request fails, the Worker falls back to a small built-in model list.
+
+## Basic Auth
+
+The Worker serves nothing without both values (fail closed), so set them before the first deploy:
+
+```bash
+wrangler secret put BASIC_AUTH_USER
+wrangler secret put BASIC_AUTH_PASSWORD
+```
+
+Locally, put the same keys in `.dev.vars` (copy `.dev.vars.example`). Passwords are compared through a SHA-256 digest, so the check does not leak the secret through timing.
 
 ## License
 
