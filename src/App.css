@@ -41,6 +41,21 @@
   margin-top: 1px;
 }
 
+.free-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.free-toggle input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .clear-btn {
   font-size: 0.8rem;
   color: var(--text-muted);

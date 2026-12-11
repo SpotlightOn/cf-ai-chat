@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // .dev.vars holds the local Cloudflare API token. Deny every tool path that
+  // could expose its contents. Later rules win, so the example template stays
+  // readable and editable.
+  "permissions": [
+    { "action": "read", "resource": "*dev.vars*", "effect": "deny" },
+    { "action": "edit", "resource": "*dev.vars*", "effect": "deny" },
+    { "action": "shell", "resource": "*dev.vars*", "effect": "deny" },
+    { "action": "glob", "resource": "*dev.vars*", "effect": "deny" },
+    { "action": "read", "resource": "*dev.vars.example", "effect": "allow" },
+    { "action": "edit", "resource": "*dev.vars.example", "effect": "allow" }
+  ]
+}

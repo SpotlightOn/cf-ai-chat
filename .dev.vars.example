@@ -1,0 +1,4 @@
+# Copy to .dev.vars (git-ignored) for local development.
+# The API token needs "Account > Workers AI > Read".
+CLOUDFLARE_ACCOUNT_ID=your-account-id
+CLOUDFLARE_API_TOKEN=your-api-token

@@ -1,5 +1,17 @@
 # Cloudflare AI Chat
 
+[![Deploy](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/deploy.yml)
+[![Lint](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/lint.yml)
+[![Build](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/test.yml)
+[![CodeQL](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/codeql.yml)
+[![Socket](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/socket.yml/badge.svg?branch=main)](https://github.com/SpotlightOn/cf-ai-chat/actions/workflows/socket.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+
 A simple chat application with **Cloudflare Workers** + **Workers AI** and a React frontend (Vite). Supports multiple text and image generation models.
 
 ## Features
