@@ -2,25 +2,34 @@ name: Deploy to Cloudflare
 
 # Builds the app for Cloudflare Workers and deploys it. Needs two repository
 # secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+# The token needs Account > Workers Scripts > Edit and Account Settings > Read.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two production deploys at once; queue the newer one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 jobs:
   deploy:
     name: Build and deploy
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v7
 
       # Fail fast with a readable message instead of a cryptic wrangler error,
       # and prove the token actually works before spending time on the build.
       - name: Check Cloudflare credentials
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           missing=""
           [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
@@ -32,19 +41,16 @@ jobs:
           fi
           npx --yes wrangler@4 whoami
 
+      # Installs pnpm, Node.js (from .nvmrc), caches the pnpm store and runs
+      # pnpm install --frozen-lockfile. Replaces actions/setup-node plus a
+      # separate install step.
       - name: Setup pnpm
         uses: pnpm/setup@v3
         with:
           version: 12
-          cache: true
-
-      - uses: actions/setup-node@v7
-        with:
           node-version-file: ".nvmrc"
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+          cache: true
+          require-lockfile: true
 
       - name: Build
         run: pnpm build
@@ -56,6 +62,3 @@ jobs:
       # supply-chain policy.
       - name: Deploy
         run: npx --yes wrangler@4 deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

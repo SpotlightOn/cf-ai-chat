@@ -1,6 +1,6 @@
 # Socket Security GitHub Actions workflow
-# Runs a Socket supply-chain security scan on every push to any branch and
-# on every pull request.
+# Runs a Socket supply-chain security scan on pushes to main and on every
+# pull request.
 #
 # Requires a repository secret: SOCKET_SECURITY_API_KEY
 # (create a token at https://socket.dev/settings/api-tokens)
@@ -9,12 +9,12 @@ name: Socket
 
 on:
   push:
-    branches: ['**']
+    branches: ['main']
   pull_request:
     types: [opened, synchronize, reopened]
 
 concurrency:
-  group: socket-scan-${{ github.ref }}-${{ github.sha }}
+  group: socket-scan-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -26,6 +26,7 @@ jobs:
   socket-security:
     name: Socket supply-chain scan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Clone repository

@@ -29,6 +29,7 @@ interface ModelEntry {
   type: "text" | "image";
   description?: string;
   task?: string;
+  requiresPaidPlan?: boolean;
   properties?: Array<{ id: string; value: string }>;
   [key: string]: unknown;
 }
@@ -44,32 +45,11 @@ const FALLBACK_MODELS: ModelEntry[] = [
     description: "Fast and efficient multilingual text generation model with a 131,072 token context window.",
   },
   {
-    id: "@cf/meta/llama-3.1-8b-instruct",
-    name: "Llama 3.1 8B Instruct",
+    id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    name: "Llama 3.3 70B Instruct FP8 Fast",
     type: "text",
     task: "Text Generation",
-    description: "Meta Llama 3.1 8B instruction-tuned text generation model.",
-  },
-  {
-    id: "@cf/meta/llama-3.2-3b-instruct",
-    name: "Llama 3.2 3B Instruct",
-    type: "text",
-    task: "Text Generation",
-    description: "Lightweight Llama 3.2 instruction-tuned model optimized for multilingual dialogue.",
-  },
-  {
-    id: "@cf/qwen/qwen1.5-14b-chat-awq",
-    name: "Qwen 1.5 14B Chat AWQ",
-    type: "text",
-    task: "Text Generation",
-    description: "Qwen 1.5 14B chat model with AWQ quantization.",
-  },
-  {
-    id: "@cf/mistral/mistral-7b-instruct-v0.1",
-    name: "Mistral 7B Instruct v0.1",
-    type: "text",
-    task: "Text Generation",
-    description: "Mistral 7B instruction-tuned text generation model.",
+    description: "Llama 3.3 70B quantized to fp8 precision, optimized to be faster.",
   },
   {
     id: "@cf/black-forest-labs/flux-1-schnell",
@@ -77,20 +57,6 @@ const FALLBACK_MODELS: ModelEntry[] = [
     type: "image",
     task: "Text-to-Image",
     description: "FLUX.1 [schnell] is a 12 billion parameter rectified flow transformer for generating images from text descriptions.",
-  },
-  {
-    id: "@cf/bytedance/stable-diffusion-xl-lightning",
-    name: "Stable Diffusion XL Lightning",
-    type: "image",
-    task: "Text-to-Image",
-    description: "Lightning-fast text-to-image generation model capable of high-quality 1024px images in a few steps.",
-  },
-  {
-    id: "@cf/stabilityai/stable-diffusion-xl-base-1.0",
-    name: "Stable Diffusion XL Base 1.0",
-    type: "image",
-    task: "Text-to-Image",
-    description: "Diffusion-based text-to-image generative model by Stability AI.",
   },
 ];
 
@@ -109,6 +75,26 @@ function modelTypeFromTask(taskName?: string): ModelEntry["type"] | null {
   return null;
 }
 
+// Catalog models with a non-chat input schema (decision and classification).
+const NON_CHAT_MODEL_PREFIXES = [
+  "@cf/cloudflare/clef",
+  "@cf/cloudflare/clairic",
+  "@cf/meta/llama-guard",
+];
+
+// Catalog models that this account cannot run. Codes from live probes:
+// 4003 no config, 5018 account not allowed, 5016 license agreement (EU excluded).
+const UNAVAILABLE_MODEL_IDS = [
+  "@cf/utter-project/eurollm-9b-it",
+  "@cf/swiss-ai/apertus-v1.5-8b",
+  "@cf/meta/llama-3.2-11b-vision-instruct",
+];
+
+function isSelectableModel(id: string): boolean {
+  if (UNAVAILABLE_MODEL_IDS.includes(id)) return false;
+  return !NON_CHAT_MODEL_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
+
 function formatModelName(id: string): string {
   const part = id.split("/").pop() || id;
   return part
@@ -121,7 +107,12 @@ function formatModelName(id: string): string {
 async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
   const apiToken = env.CLOUDFLARE_API_TOKEN;
-  if (!accountId || !apiToken) return FALLBACK_MODELS;
+  if (!accountId || !apiToken) {
+    console.warn(
+      "CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN not set; using fallback models"
+    );
+    return FALLBACK_MODELS;
+  }
 
   const models: ModelEntry[] = [];
   let page = 1;
@@ -136,7 +127,9 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${apiToken}` },
     });
-    if (!res.ok) throw new Error(`Cloudflare API error: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`Cloudflare API error: ${res.status} ${await res.text()}`);
+    }
 
     const data = (await res.json()) as {
       success?: boolean;
@@ -154,7 +147,7 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
 
     for (const item of data.result) {
       const type = modelTypeFromTask(item.task?.name);
-      if (!type || !item.name) continue;
+      if (!type || !item.name || !isSelectableModel(item.name)) continue;
       const properties = Array.isArray(item.properties)
         ? item.properties
             .filter(
@@ -163,6 +156,12 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
             )
             .map((p) => ({ id: p.property_id, value: p.value }))
         : undefined;
+      const requiresPaidPlan = Array.isArray(item.properties)
+        ? item.properties.some(
+            (p) =>
+              p?.property_id === "require_workers_paid" && String(p?.value) === "true"
+          )
+        : false;
       models.push({
         ...item,
         id: item.name,
@@ -170,6 +169,7 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
         type,
         description: item.description || undefined,
         task: item.task?.name || undefined,
+        requiresPaidPlan: requiresPaidPlan || undefined,
         properties: properties && properties.length > 0 ? properties : undefined,
       });
     }
@@ -218,6 +218,22 @@ function resolveModel(modelId: string | undefined, models: ModelEntry[]): ModelE
   }
   const defaultId = getDefaultModel(models);
   return models.find((m) => m.id === defaultId);
+}
+
+function deprecatedModelError(err: unknown): Response | null {
+  const message = err instanceof Error ? err.message : String(err);
+  const match = message.match(/(@cf\/[^\s`]+) was deprecated/);
+  if (!match) return null;
+  return Response.json(
+    { error: `Model ${match[1]} is no longer available. Please select another model.` },
+    { status: 409 }
+  );
+}
+
+function modelRequestError(err: unknown): Response | null {
+  const message = err instanceof Error ? err.message : String(err);
+  if (!/\b(4003|5006|5016|5018|5035)\b/.test(message)) return null;
+  return Response.json({ error: message }, { status: 400 });
 }
 
 function unauthorized(): Response {
@@ -373,6 +389,10 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     return Response.json({ reply, model: modelConfig.id });
 
   } catch (err) {
+    const deprecated = deprecatedModelError(err);
+    if (deprecated) return deprecated;
+    const modelError = modelRequestError(err);
+    if (modelError) return modelError;
     console.error("Chat error:", err);
     return Response.json({ error: "An error occurred while processing your request" }, { status: 500 });
   }
@@ -449,6 +469,10 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
     return Response.json({ result: raw }, { status: 200 });
 
   } catch (err) {
+    const deprecated = deprecatedModelError(err);
+    if (deprecated) return deprecated;
+    const modelError = modelRequestError(err);
+    if (modelError) return modelError;
     console.error("Image generation error:", err);
     return Response.json({ error: "An error occurred while generating the image" }, { status: 500 });
   }

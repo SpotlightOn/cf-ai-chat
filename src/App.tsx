@@ -13,6 +13,7 @@ interface Model {
   id: string;
   name: string;
   type: "text" | "image";
+  requiresPaidPlan?: boolean;
   [key: string]: unknown;
 }
 
@@ -53,7 +54,11 @@ function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [models, setModels] = useState<Model[]>([]);
+  const [defaultModel, setDefaultModel] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
+  const [freeOnly, setFreeOnly] = useState<boolean>(
+    () => localStorage.getItem("cfai.freeOnly") !== "0"
+  );
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const infoDialogRef = useRef<HTMLDialogElement>(null);
@@ -76,6 +81,7 @@ function App() {
       .then((data: any) => {
         if (data.models) {
           setModels(data.models);
+          if (data.defaultModel) setDefaultModel(data.defaultModel);
           const savedModel = localStorage.getItem("cfai.model");
           if (savedModel && data.models.some((m: Model) => m.id === savedModel)) {
             setSelectedModel(savedModel);
@@ -89,10 +95,29 @@ function App() {
       .catch((err) => console.error("Failed to load models:", err));
   }, []);
 
+  const visibleModels = freeOnly
+    ? models.filter((m) => !m.requiresPaidPlan)
+    : models;
+
+  useEffect(() => {
+    if (visibleModels.length === 0) return;
+    if (visibleModels.some((m) => m.id === selectedModel)) return;
+    const fallback = visibleModels.some((m) => m.id === defaultModel)
+      ? defaultModel
+      : visibleModels[0].id;
+    setSelectedModel(fallback);
+  }, [visibleModels, selectedModel, defaultModel]);
+
   function handleModelChange(e: React.ChangeEvent<HTMLSelectElement>) {
     const model = e.target.value;
     setSelectedModel(model);
     localStorage.setItem("cfai.model", model);
+  }
+
+  function handleFreeOnlyChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const checked = e.target.checked;
+    setFreeOnly(checked);
+    localStorage.setItem("cfai.freeOnly", checked ? "1" : "0");
   }
 
   const currentModel = models.find((m) => m.id === selectedModel);
@@ -228,6 +253,15 @@ function App() {
         <div style={{ display: "flex", gap: "0.75rem", alignItems: "center" }}>
           {models.length > 0 && (
             <>
+              <label className="free-toggle" title="Show only models available on the Workers Free plan">
+                <input
+                  type="checkbox"
+                  checked={freeOnly}
+                  onChange={handleFreeOnlyChange}
+                  disabled={isLoading}
+                />
+                Free
+              </label>
               <select
                 value={selectedModel}
                 onChange={handleModelChange}
@@ -242,7 +276,7 @@ function App() {
                   cursor: "pointer",
                 }}
               >
-                {models.map((model) => (
+                {visibleModels.map((model) => (
                   <option key={model.id} value={model.id}>
                     {model.name}
                   </option>
