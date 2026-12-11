@@ -3,6 +3,9 @@ export interface Env {
   ASSETS: Fetcher;
   CLOUDFLARE_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
+  BASIC_AUTH_USER?: string;
+  BASIC_AUTH_PASSWORD?: string;
+  WORKERS_PAID?: string;
 }
 
 interface ChatMessage {
@@ -30,6 +33,7 @@ interface ModelEntry {
   description?: string;
   task?: string;
   requiresPaidPlan?: boolean;
+  thirdParty?: boolean;
   properties?: Array<{ id: string; value: string }>;
   [key: string]: unknown;
 }
@@ -65,6 +69,9 @@ const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 let modelCache: { models: ModelEntry[]; expiresAt: number } | null = null;
 let modelFetch: Promise<ModelEntry[]> | null = null;
 
+// Keeps the missing-credentials message to once per isolate.
+let authConfigured = false;
+
 const SYSTEM_PROMPT =
   "You are a helpful and friendly AI assistant. Answer clearly and concisely. Respond in the same language the user writes in unless they explicitly ask otherwise.";
 
@@ -83,16 +90,27 @@ const NON_CHAT_MODEL_PREFIXES = [
 ];
 
 // Catalog models that this account cannot run. Codes from live probes:
-// 4003 no config, 5018 account not allowed, 5016 license agreement (EU excluded).
+// 4003 no config, 5018 account not allowed.
 const UNAVAILABLE_MODEL_IDS = [
   "@cf/utter-project/eurollm-9b-it",
   "@cf/swiss-ai/apertus-v1.5-8b",
-  "@cf/meta/llama-3.2-11b-vision-instruct",
 ];
+
+// Past their catalog deprecation date, hidden by the API by default, but still
+// answering requests. Verified against the API on 2026-12-11.
+const DEPRECATED_BUT_WORKING = ["@cf/meta/llama-3.2-3b-instruct"];
 
 function isSelectableModel(id: string): boolean {
   if (UNAVAILABLE_MODEL_IDS.includes(id)) return false;
   return !NON_CHAT_MODEL_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
+
+// The catalog reports a planned deprecation date; models past it are gone.
+function isDeprecated(properties: Array<{ property_id?: string; value?: unknown }>): boolean {
+  const entry = properties.find((p) => p.property_id === "planned_deprecation_date");
+  if (!entry || typeof entry.value !== "string") return false;
+  const date = Date.parse(entry.value);
+  return Number.isFinite(date) && date <= Date.now();
 }
 
 function formatModelName(id: string): string {
@@ -123,6 +141,7 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
     );
     url.searchParams.set("per_page", "100");
     url.searchParams.set("page", String(page));
+    url.searchParams.set("include_deprecated", "true");
 
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${apiToken}` },
@@ -148,6 +167,13 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
     for (const item of data.result) {
       const type = modelTypeFromTask(item.task?.name);
       if (!type || !item.name || !isSelectableModel(item.name)) continue;
+      const rawProperties = Array.isArray(item.properties) ? item.properties : [];
+      if (
+        isDeprecated(rawProperties) &&
+        !DEPRECATED_BUT_WORKING.includes(item.name)
+      ) {
+        continue;
+      }
       const properties = Array.isArray(item.properties)
         ? item.properties
             .filter(
@@ -179,12 +205,77 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
     page += 1;
   }
 
+  try {
+    models.push(...(await fetchThirdPartyModels(env)));
+  } catch (err) {
+    console.warn("Failed to load third-party models:", err);
+  }
+
   const deduped = Array.from(new Map(models.map((m) => [m.id, m])).values());
   deduped.sort((a, b) => {
     if (a.type !== b.type) return a.type === "text" ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
   return deduped.length > 0 ? deduped : FALLBACK_MODELS;
+}
+
+// Third-party models routed through AI Gateway. They are billed per request
+// via Unified Billing, so they only show up when the Free filter is off.
+async function fetchThirdPartyModels(env: Env): Promise<ModelEntry[]> {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  const apiToken = env.CLOUDFLARE_API_TOKEN;
+  if (!accountId || !apiToken) return [];
+
+  const models: ModelEntry[] = [];
+  let page = 1;
+  let totalPages = 1;
+
+  do {
+    const url = new URL(`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models`);
+    url.searchParams.set("per_page", "100");
+    url.searchParams.set("page", String(page));
+
+    const res = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${apiToken}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Cloudflare API error: ${res.status} ${await res.text()}`);
+    }
+
+    const data = (await res.json()) as {
+      success?: boolean;
+      result?: Array<{
+        model_id?: string;
+        name?: string;
+        description?: string;
+        task?: string;
+        pricing?: Record<string, number>;
+      }>;
+      result_info?: { per_page?: number; total_count?: number };
+    };
+    if (!data.success || !Array.isArray(data.result)) {
+      throw new Error("Invalid Cloudflare API response");
+    }
+
+    for (const item of data.result) {
+      const type = modelTypeFromTask(item.task);
+      if (!type || !item.model_id) continue;
+      models.push({
+        id: item.model_id,
+        name: item.name || formatModelName(item.model_id),
+        type,
+        description: item.description || undefined,
+        task: item.task,
+        requiresPaidPlan: true,
+        thirdParty: true,
+      });
+    }
+
+    totalPages = Math.ceil((data.result_info?.total_count ?? 0) / (data.result_info?.per_page ?? 100)) || 1;
+    page += 1;
+  } while (page <= totalPages);
+
+  return models;
 }
 
 async function getModels(env: Env): Promise<ModelEntry[]> {
@@ -220,6 +311,24 @@ function resolveModel(modelId: string | undefined, models: ModelEntry[]): ModelE
   return models.find((m) => m.id === defaultId);
 }
 
+// The catalog marks paid-plan and third-party models. WORKERS_PAID states that the
+// operator pays for them; without it the Worker refuses them, so the Free filter in
+// the browser is not the only gate.
+function isEntitled(model: ModelEntry, env: Env): boolean {
+  return !model.requiresPaidPlan || env.WORKERS_PAID === "true";
+}
+
+function entitlementError(model: ModelEntry): Response {
+  return Response.json(
+    {
+      error:
+        `Model ${model.id} requires a paid Workers plan or AI Gateway credits. ` +
+        "Set WORKERS_PAID=true on the Worker to allow it.",
+    },
+    { status: 402 }
+  );
+}
+
 function deprecatedModelError(err: unknown): Response | null {
   const message = err instanceof Error ? err.message : String(err);
   const match = message.match(/(@cf\/[^\s`]+) was deprecated/);
@@ -236,6 +345,13 @@ function modelRequestError(err: unknown): Response | null {
   return Response.json({ error: message }, { status: 400 });
 }
 
+// AI Gateway rejects third-party calls when no credits are available.
+function billingError(err: unknown): Response | null {
+  const message = err instanceof Error ? err.message : String(err);
+  if (!/\b2021\b/.test(message)) return null;
+  return Response.json({ error: message }, { status: 402 });
+}
+
 function unauthorized(): Response {
   return new Response("Unauthorized", {
     status: 401,
@@ -246,7 +362,39 @@ function unauthorized(): Response {
   });
 }
 
-function checkBasicAuth(request: Request): Response | null {
+// Both sides are reduced to a SHA-256 digest first, so the string comparison
+// below runs in constant time with respect to the secret.
+async function digest(value: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function secretsMatch(given: string, expected: string): Promise<boolean> {
+  const [a, b] = await Promise.all([digest(given), digest(expected)]);
+  return a === b;
+}
+
+async function checkBasicAuth(request: Request, env: Env): Promise<Response | null> {
+  const user = env.BASIC_AUTH_USER;
+  const password = env.BASIC_AUTH_PASSWORD;
+
+  // Fail closed: without credentials configured, nothing is served.
+  if (!user || !password) {
+    if (!authConfigured) {
+      authConfigured = true;
+      console.error(
+        "BASIC_AUTH_USER/BASIC_AUTH_PASSWORD is not set. Set them as Worker secrets " +
+          "(wrangler secret put BASIC_AUTH_PASSWORD) or in .dev.vars. Refusing requests."
+      );
+    }
+    return Response.json(
+      { error: "Basic auth is not configured on this Worker" },
+      { status: 500 }
+    );
+  }
+
   const authHeader = request.headers.get("authorization");
   if (!authHeader || !authHeader.startsWith("Basic ")) {
     return unauthorized();
@@ -260,7 +408,15 @@ function checkBasicAuth(request: Request): Response | null {
     return unauthorized();
   }
 
-  if (decoded !== "admin:admin") {
+  const separator = decoded.indexOf(":");
+  if (separator === -1) {
+    return unauthorized();
+  }
+
+  const givenUser = decoded.slice(0, separator);
+  const givenPassword = decoded.slice(separator + 1);
+
+  if (!(await secretsMatch(givenUser, user)) || !(await secretsMatch(givenPassword, password))) {
     return unauthorized();
   }
 
@@ -283,7 +439,7 @@ export default {
     }
 
     // Basic Auth
-    const authError = checkBasicAuth(request);
+    const authError = await checkBasicAuth(request, env);
     if (authError) {
       return authError;
     }
@@ -358,6 +514,10 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
       return Response.json({ error: "No available model found" }, { status: 500 });
     }
 
+    if (!isEntitled(modelConfig, env)) {
+      return entitlementError(modelConfig);
+    }
+
     // Image models don't support chat completions
     if (modelConfig.type === "image") {
       return Response.json(
@@ -393,6 +553,8 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     if (deprecated) return deprecated;
     const modelError = modelRequestError(err);
     if (modelError) return modelError;
+    const billing = billingError(err);
+    if (billing) return billing;
     console.error("Chat error:", err);
     return Response.json({ error: "An error occurred while processing your request" }, { status: 500 });
   }
@@ -441,6 +603,24 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
 
     // Some models return base64 or object with image
     const raw = result as any;
+
+    // Third-party image models (AI Gateway) return { state, result: { image: <url> } }
+    const resultUrl = raw.result?.image;
+    if (typeof resultUrl === "string" && /^https?:\/\//.test(resultUrl)) {
+      const imgRes = await fetch(resultUrl);
+      if (!imgRes.ok) {
+        return Response.json(
+          { error: `Failed to download generated image: ${imgRes.status}` },
+          { status: 502 }
+        );
+      }
+      return new Response(imgRes.body, {
+        headers: {
+          "Content-Type": imgRes.headers.get("content-type") ?? "image/png",
+        },
+      });
+    }
+
     if (raw.image) {
       // Could be base64
       if (typeof raw.image === "string") {
@@ -473,6 +653,8 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
     if (deprecated) return deprecated;
     const modelError = modelRequestError(err);
     if (modelError) return modelError;
+    const billing = billingError(err);
+    if (billing) return billing;
     console.error("Image generation error:", err);
     return Response.json({ error: "An error occurred while generating the image" }, { status: 500 });
   }
