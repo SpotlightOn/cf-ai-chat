@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, FormEvent, KeyboardEvent, type ReactNode } from "react";
+import { Markdown } from "./markdown";
 import "./App.css";
 
 interface Message {
@@ -271,7 +272,7 @@ function App() {
                   borderRadius: "8px",
                   border: "1px solid var(--border)",
                   background: "var(--surface)",
-                  color: "var(--text-primary)",
+                  color: "var(--text)",
                   fontSize: "0.875rem",
                   cursor: "pointer",
                 }}
@@ -340,7 +341,11 @@ function App() {
                       }}
                     />
                   ) : msg.content ? (
-                    msg.content
+                    msg.role === "assistant" ? (
+                      <Markdown text={msg.content} />
+                    ) : (
+                      msg.content
+                    )
                   ) : (
                     <span className="typing">
                       <span></span>
