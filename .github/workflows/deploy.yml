@@ -1,7 +1,7 @@
 name: Deploy to Cloudflare
 
-# Builds the app for Cloudflare Workers and deploys it. Needs two repository
-# secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+# Builds the app for Cloudflare Workers and deploys it with cf. Needs two
+# repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
 # The token needs Account > Workers Scripts > Edit and Account Settings > Read.
 on:
   push:
@@ -27,8 +27,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Fail fast with a readable message instead of a cryptic wrangler error,
-      # and prove the token actually works before spending time on the build.
+      # Installs pnpm, Node.js (from .nvmrc), caches the pnpm store and runs
+      # pnpm install --frozen-lockfile. Replaces actions/setup-node plus a
+      # separate install step. cf comes from the project's devDependencies.
+      - name: Setup pnpm
+        uses: pnpm/setup@v3
+        with:
+          version: 12
+          node-version-file: ".nvmrc"
+          cache: true
+          require-lockfile: true
+
+      # Fail fast with a readable message and prove the token works before
+      # spending time on the build.
       - name: Check Cloudflare credentials
         run: |
           missing=""
@@ -39,26 +50,10 @@ jobs:
             echo "Add them under Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          npx --yes wrangler@4 whoami
-
-      # Installs pnpm, Node.js (from .nvmrc), caches the pnpm store and runs
-      # pnpm install --frozen-lockfile. Replaces actions/setup-node plus a
-      # separate install step.
-      - name: Setup pnpm
-        uses: pnpm/setup@v3
-        with:
-          version: 12
-          node-version-file: ".nvmrc"
-          cache: true
-          require-lockfile: true
+          pnpm exec cf auth whoami
 
       - name: Build
         run: pnpm build
 
-      # Deliberately not cloudflare/wrangler-action: it installs wrangler with
-      # this project's package manager, and pnpm refuses the install scripts of
-      # its esbuild/workerd dependencies (ERR_PNPM_IGNORED_BUILDS). npm does not
-      # block them, so npx gets us a working wrangler without loosening pnpm's
-      # supply-chain policy.
       - name: Deploy
-        run: npx --yes wrangler@4 deploy
+        run: pnpm exec cf deploy
