@@ -20,6 +20,8 @@
   --danger: #ef4444;
   --radius: 12px;
   --font: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --picker-control-width: 216px;
 }
 
 html,
