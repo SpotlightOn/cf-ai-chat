@@ -2,3 +2,11 @@
 # The API token needs "Account > Workers AI > Read".
 CLOUDFLARE_ACCOUNT_ID=your-account-id
 CLOUDFLARE_API_TOKEN=your-api-token
+
+# Login for the app. Without both values the Worker serves nothing (fail closed).
+BASIC_AUTH_USER=your-user
+BASIC_AUTH_PASSWORD=your-strong-password
+
+# Set to true only when the account has the Workers Paid plan or AI Gateway credits.
+# Paid-plan and third-party models are refused otherwise. Free-plan models are unaffected.
+WORKERS_PAID=false

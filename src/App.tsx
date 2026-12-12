@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect, FormEvent, KeyboardEvent, type ReactNode } from "react";
+import { Markdown } from "./markdown";
+import { DEFAULT_MODEL, FALLBACK_MODELS, type ModelEntry } from "../shared/models";
 import "./App.css";
 
 interface Message {
@@ -9,12 +11,58 @@ interface Message {
   imageUrl?: string;
 }
 
-interface Model {
-  id: string;
-  name: string;
-  type: "text" | "image";
-  requiresPaidPlan?: boolean;
-  [key: string]: unknown;
+type Model = ModelEntry;
+
+// Longer than the Worker's own catalog timeout, so the timeout here only covers
+// a request that never answers.
+const MODELS_TIMEOUT_MS = 15000;
+
+/**
+ * Fills the model selector's box while /api/models has not answered. Same box as
+ * the select, so nothing moves when the list arrives; the dots follow the motion
+ * of the typing indicator and stay readable against the header.
+ */
+function ModelPlaceholder() {
+  return (
+    <span className="picker__skeleton" role="status" aria-busy="true">
+      <span className="picker__skeleton-dot" />
+      <span className="picker__skeleton-dot" />
+      <span className="picker__skeleton-dot" />
+      <svg className="picker__skeleton-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
+        <path d="M2.5 4.5L6 8l3.5-3.5" />
+      </svg>
+      <span className="picker__sr-text">Loading models</span>
+    </span>
+  );
+}
+
+interface ModelGroup {
+  label: string;
+  models: Model[];
+}
+
+const GROUP_KINDS: Array<{ label: string; kind: "chat" | "image"; source: "free" | "plan" | "gateway" }> = [
+  { label: "Chat", kind: "chat", source: "free" },
+  { label: "Chat (paid plan)", kind: "chat", source: "plan" },
+  { label: "Chat (AI Gateway)", kind: "chat", source: "gateway" },
+  { label: "Image", kind: "image", source: "free" },
+  { label: "Image (paid plan)", kind: "image", source: "plan" },
+  { label: "Image (AI Gateway)", kind: "image", source: "gateway" },
+];
+
+function modelSource(model: Model): "free" | "plan" | "gateway" {
+  if (model.thirdParty) return "gateway";
+  return model.requiresPaidPlan ? "plan" : "free";
+}
+
+// One group per type and billing source: optgroups cannot nest, so this is the
+// partition that answers both questions a model list raises — what it does and
+// what it costs.
+function groupModels(models: Model[]): ModelGroup[] {
+  return GROUP_KINDS.map(({ label, kind, source }) => ({
+    label,
+    models: models.filter((m) => (kind === "chat" ? m.type === "text" : m.type === "image") && modelSource(m) === source),
+  })).filter((group) => group.models.length > 0);
 }
 
 function formatLabel(key: string): string {
@@ -25,25 +73,25 @@ function formatLabel(key: string): string {
 }
 
 function renderValue(value: unknown): ReactNode {
-  if (value === null || value === undefined || value === "") return <span className="model-info-empty">—</span>;
+  if (value === null || value === undefined || value === "") return <span className="info__empty">—</span>;
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "string" || typeof value === "number") return String(value);
   if (Array.isArray(value)) {
-    if (value.length === 0) return <span className="model-info-empty">—</span>;
+    if (value.length === 0) return <span className="info__empty">—</span>;
     const primitives = value.every((v) => ["string", "number", "boolean"].includes(typeof v));
     if (primitives) {
       return (
-        <ul className="model-info-props">
+        <ul className="info__props">
           {value.map((v, i) => (
             <li key={i}>{String(v)}</li>
           ))}
         </ul>
       );
     }
-    return <pre className="model-info-json">{JSON.stringify(value, null, 2)}</pre>;
+    return <pre className="info__json">{JSON.stringify(value, null, 2)}</pre>;
   }
   if (typeof value === "object") {
-    return <pre className="model-info-json">{JSON.stringify(value, null, 2)}</pre>;
+    return <pre className="info__json">{JSON.stringify(value, null, 2)}</pre>;
   }
   return String(value);
 }
@@ -54,6 +102,7 @@ function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [models, setModels] = useState<Model[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(true);
   const [defaultModel, setDefaultModel] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [freeOnly, setFreeOnly] = useState<boolean>(
@@ -76,23 +125,55 @@ function App() {
   }, [input]);
 
   useEffect(() => {
-    fetch("/api/models")
-      .then((res) => res.json())
-      .then((data: any) => {
-        if (data.models) {
-          setModels(data.models);
-          if (data.defaultModel) setDefaultModel(data.defaultModel);
-          const savedModel = localStorage.getItem("cfai.model");
-          if (savedModel && data.models.some((m: Model) => m.id === savedModel)) {
-            setSelectedModel(savedModel);
-          } else if (data.defaultModel) {
-            setSelectedModel(data.defaultModel);
-          } else if (data.models.length > 0) {
-            setSelectedModel(data.models[0].id);
-          }
-        }
+    let settled = false;
+    const controller = new AbortController();
+
+    function applyModels(list: Model[], defaultId?: string) {
+      if (settled || list.length === 0) return;
+      settled = true;
+      setModels(list);
+      const preferred = defaultId || DEFAULT_MODEL;
+      setDefaultModel(preferred);
+      const savedModel = localStorage.getItem("cfai.model");
+      if (savedModel && list.some((m) => m.id === savedModel)) {
+        setSelectedModel(savedModel);
+      } else if (list.some((m) => m.id === preferred)) {
+        setSelectedModel(preferred);
+      } else {
+        setSelectedModel(list[0].id);
+      }
+      setModelsLoading(false);
+    }
+
+    // The placeholder is replaced by the catalog, or by the built-in list once the
+    // request fails, answers nothing usable, or takes longer than MODELS_TIMEOUT_MS.
+    const timer = setTimeout(() => {
+      console.warn("Loading models timed out; using the built-in list");
+      applyModels(FALLBACK_MODELS);
+      controller.abort();
+    }, MODELS_TIMEOUT_MS);
+
+    fetch("/api/models", { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<{ models?: Model[]; defaultModel?: string }>;
       })
-      .catch((err) => console.error("Failed to load models:", err));
+      .then((data) => {
+        clearTimeout(timer);
+        applyModels(data.models ?? [], data.defaultModel);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        console.error("Failed to load models:", err);
+        applyModels(FALLBACK_MODELS);
+      });
+
+    return () => {
+      settled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, []);
 
   const visibleModels = freeOnly
@@ -227,9 +308,9 @@ function App() {
 
   return (
     <div className="app">
-      <header className="header">
-        <div className="header-left">
-          <div className="logo">
+      <header className="topbar">
+        <div className="topbar__brand">
+          <div className="topbar__logo">
             <svg width="28" height="28" viewBox="0 0 48 48" fill="none">
               <path
                 d="M24 4L4 14v20l20 10 20-10V14L24 4z"
@@ -244,73 +325,78 @@ function App() {
             </svg>
           </div>
           <div>
-            <h1>Cloudflare AI Chat</h1>
-            <p className="subtitle">
-              {currentModel ? currentModel.name : "Workers AI"}
+            <h1 className="topbar__title">Cloudflare AI Chat</h1>
+            <p className="topbar__subtitle">
+              {currentModel
+                ? currentModel.name
+                : modelsLoading
+                  ? "Loading models…"
+                  : "Workers AI"}
             </p>
           </div>
         </div>
-        <div style={{ display: "flex", gap: "0.75rem", alignItems: "center" }}>
-          {models.length > 0 && (
-            <>
-              <label className="free-toggle" title="Show only models available on the Workers Free plan">
-                <input
-                  type="checkbox"
-                  checked={freeOnly}
-                  onChange={handleFreeOnlyChange}
-                  disabled={isLoading}
-                />
-                Free
-              </label>
-              <select
-                value={selectedModel}
-                onChange={handleModelChange}
-                disabled={isLoading}
-                style={{
-                  padding: "0.5rem 0.75rem",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border)",
-                  background: "var(--surface)",
-                  color: "var(--text-primary)",
-                  fontSize: "0.875rem",
-                  cursor: "pointer",
-                }}
-              >
-                {visibleModels.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="info-btn"
-                title="Model info"
-                aria-label="Show model info"
-                onClick={() => infoDialogRef.current?.showModal()}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="12" cy="12" r="10" />
-                  <line x1="12" y1="16" x2="12" y2="12" />
-                  <line x1="12" y1="8" x2="12.01" y2="8" />
-                </svg>
-              </button>
-            </>
+        <div className="topbar__controls">
+          <label
+            className="picker__free"
+            title="Show only models available on the Workers Free plan"
+          >
+            <input
+              className="picker__checkbox"
+              type="checkbox"
+              checked={freeOnly}
+              onChange={handleFreeOnlyChange}
+              disabled={isLoading || modelsLoading}
+            />
+            Free
+          </label>
+          {modelsLoading ? (
+            <ModelPlaceholder />
+          ) : (
+            <select
+              className="picker__control"
+              value={selectedModel}
+              onChange={handleModelChange}
+              disabled={isLoading}
+            >
+              {groupModels(visibleModels).map((group) => (
+                <optgroup key={group.label} label={`${group.label} (${group.models.length})`}>
+                  {group.models.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.name}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
           )}
+          <button
+            type="button"
+            className="picker__info"
+            title="Model info"
+            aria-label="Show model info"
+            disabled={modelsLoading || !currentModel}
+            onClick={() => infoDialogRef.current?.showModal()}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="16" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12.01" y2="8" />
+            </svg>
+          </button>
           {messages.length > 0 && (
-            <button className="clear-btn" onClick={clearChat} title="Start new chat">
+            <button className="topbar__new-chat" onClick={clearChat} title="Start new chat">
               New Chat
             </button>
           )}
         </div>
       </header>
 
-      <main className="chat-window">
+      <main className="chat">
         {messages.length === 0 ? (
-          <div className="empty-state">
-            <div className="empty-icon">💬</div>
-            <h2>Start a conversation</h2>
-            <p>
+          <div className="empty">
+            <div className="empty__icon">💬</div>
+            <h2 className="empty__title">Start a conversation</h2>
+            <p className="empty__text">
               Ask a question or start a chat.
               <br />
               {isImageModel
@@ -319,33 +405,33 @@ function App() {
             </p>
           </div>
         ) : (
-          <div className="messages">
+          <div className="chat__messages">
             {messages.map((msg) => (
               <div
                 key={msg.id}
-                className={`message ${msg.role === "user" ? "user" : "assistant"}`}
+                className={`message ${msg.role === "user" ? "message--user" : "message--assistant"}`}
               >
-                <div className="message-role">
+                <div className="message__role">
                   {msg.role === "user" ? "You" : "AI"}
                 </div>
-                <div className="message-content">
+                <div className="message__content">
                   {msg.type === "image" && msg.imageUrl ? (
                     <img
+                      className="message__image"
                       src={msg.imageUrl}
                       alt="Generated"
-                      style={{
-                        maxWidth: "100%",
-                        borderRadius: "8px",
-                        marginTop: "0.5rem",
-                      }}
                     />
                   ) : msg.content ? (
-                    msg.content
+                    msg.role === "assistant" ? (
+                      <Markdown text={msg.content} />
+                    ) : (
+                      msg.content
+                    )
                   ) : (
                     <span className="typing">
-                      <span></span>
-                      <span></span>
-                      <span></span>
+                      <span className="typing__dot"></span>
+                      <span className="typing__dot"></span>
+                      <span className="typing__dot"></span>
                     </span>
                   )}
                 </div>
@@ -357,15 +443,16 @@ function App() {
       </main>
 
       {error && (
-        <div className="error-banner">
-          <span>⚠ {error}</span>
-          <button onClick={() => setError(null)}>×</button>
+        <div className="alert">
+          <span className="alert__text">⚠ {error}</span>
+          <button className="alert__close" onClick={() => setError(null)}>×</button>
         </div>
       )}
 
-      <form className="input-area" onSubmit={sendMessage}>
-        <div className="input-wrapper">
+      <form className="composer" onSubmit={sendMessage}>
+        <div className="composer__field">
           <textarea
+            className="composer__input"
             ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -382,12 +469,12 @@ function App() {
         </div>
         <button
           type="submit"
-          className="send-btn"
+          className="composer__send"
           disabled={!input.trim() || isLoading}
           title="Send"
         >
           {isLoading ? (
-            <span className="spinner" />
+            <span className="composer__spinner" />
           ) : (
             <svg
               width="22"
@@ -408,7 +495,7 @@ function App() {
 
       <dialog
         ref={infoDialogRef}
-        className="model-info-dialog"
+        className="info"
         onClick={(e) => {
           if (e.target === infoDialogRef.current) infoDialogRef.current.close();
         }}
@@ -420,23 +507,23 @@ function App() {
             ...Object.entries(currentModel).filter(([k]) => !preferred.includes(k)),
           ];
           return (
-            <div className="model-info-content">
-              <div className="model-info-header">
-                <h2>{currentModel.name}</h2>
+            <div className="info__content">
+              <div className="info__header">
+                <h2 className="info__title">{currentModel.name}</h2>
                 <button
                   type="button"
-                  className="model-info-close"
+                  className="info__close"
                   aria-label="Close"
                   onClick={() => infoDialogRef.current?.close()}
                 >
                   ×
                 </button>
               </div>
-              <dl className="model-info-list">
+              <dl className="info__list">
                 {entries.map(([key, value]) => (
-                  <div key={key} className="model-info-row">
-                    <dt>{formatLabel(key)}</dt>
-                    <dd>{renderValue(value)}</dd>
+                  <div key={key} className="info__row">
+                    <dt className="info__term">{formatLabel(key)}</dt>
+                    <dd className="info__value">{renderValue(value)}</dd>
                   </div>
                 ))}
               </dl>
