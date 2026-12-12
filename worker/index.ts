@@ -26,45 +26,17 @@ interface ImageGenerateRequest {
   num_steps?: number;
 }
 
-interface ModelEntry {
-  id: string;
-  name: string;
-  type: "text" | "image";
-  description?: string;
-  task?: string;
-  requiresPaidPlan?: boolean;
-  thirdParty?: boolean;
-  properties?: Array<{ id: string; value: string }>;
-  [key: string]: unknown;
-}
-
-const DEFAULT_MODEL = "@cf/zai-org/glm-4.7-flash";
-
-const FALLBACK_MODELS: ModelEntry[] = [
-  {
-    id: "@cf/zai-org/glm-4.7-flash",
-    name: "GLM 4.7 Flash",
-    type: "text",
-    task: "Text Generation",
-    description: "Fast and efficient multilingual text generation model with a 131,072 token context window.",
-  },
-  {
-    id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    name: "Llama 3.3 70B Instruct FP8 Fast",
-    type: "text",
-    task: "Text Generation",
-    description: "Llama 3.3 70B quantized to fp8 precision, optimized to be faster.",
-  },
-  {
-    id: "@cf/black-forest-labs/flux-1-schnell",
-    name: "Flux 1 Schnell",
-    type: "image",
-    task: "Text-to-Image",
-    description: "FLUX.1 [schnell] is a 12 billion parameter rectified flow transformer for generating images from text descriptions.",
-  },
-];
+import {
+  DEFAULT_MODEL,
+  FALLBACK_MODELS,
+  type ModelEntry,
+} from "../shared/models";
 
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+
+// A catalog request that hangs must not hold up the response: the callers fall
+// back through the same path as an error.
+const CATALOG_TIMEOUT_MS = 10 * 1000;
 
 let modelCache: { models: ModelEntry[]; expiresAt: number } | null = null;
 let modelFetch: Promise<ModelEntry[]> | null = null;
@@ -145,6 +117,7 @@ async function fetchModelsFromCloudflare(env: Env): Promise<ModelEntry[]> {
 
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${apiToken}` },
+      signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`Cloudflare API error: ${res.status} ${await res.text()}`);
@@ -228,7 +201,7 @@ async function fetchThirdPartyModels(env: Env): Promise<ModelEntry[]> {
 
   const models: ModelEntry[] = [];
   let page = 1;
-  let totalPages = 1;
+  let totalPages: number;
 
   do {
     const url = new URL(`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models`);
@@ -237,6 +210,7 @@ async function fetchThirdPartyModels(env: Env): Promise<ModelEntry[]> {
 
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${apiToken}` },
+      signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`Cloudflare API error: ${res.status} ${await res.text()}`);
@@ -329,27 +303,45 @@ function entitlementError(model: ModelEntry): Response {
   );
 }
 
-function deprecatedModelError(err: unknown): Response | null {
-  const message = err instanceof Error ? err.message : String(err);
-  const match = message.match(/(@cf\/[^\s`]+) was deprecated/);
-  if (!match) return null;
-  return Response.json(
-    { error: `Model ${match[1]} is no longer available. Please select another model.` },
-    { status: 409 }
-  );
-}
+// HTTP status per upstream AI error code. Unknown codes still get the upstream
+// message, with 502.
+const AI_ERROR_STATUS: Record<number, number> = {
+  2021: 402, // AI Gateway credits exhausted
+  4006: 429, // daily free allocation used up
+  5035: 402, // Workers Paid plan required
+  5028: 410, // model deprecated
+  4003: 400, // model has no config
+  5006: 400, // input does not match the model schema
+  5016: 400, // license agreement
+  5018: 400, // account not allowed
+};
 
-function modelRequestError(err: unknown): Response | null {
-  const message = err instanceof Error ? err.message : String(err);
-  if (!/\b(4003|5006|5016|5018|5035)\b/.test(message)) return null;
-  return Response.json({ error: message }, { status: 400 });
-}
+// Every AI failure reaches the client with its upstream text: the caller is the
+// operator's own user, and the message (quota, plan, model) is what they need.
+function aiErrorResponse(err: unknown): Response | null {
+  const raw = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : "";
 
-// AI Gateway rejects third-party calls when no credits are available.
-function billingError(err: unknown): Response | null {
-  const message = err instanceof Error ? err.message : String(err);
-  if (!/\b2021\b/.test(message)) return null;
-  return Response.json({ error: message }, { status: 402 });
+  if (name === "TimeoutError" || name === "AbortError") {
+    return Response.json(
+      { error: "The AI service did not answer in time. Please retry." },
+      { status: 504 }
+    );
+  }
+
+  const marker = /Ai(?:Gateway)?Error|InferenceUpstream/;
+  if (!marker.test(name) && !marker.test(raw)) return null;
+
+  const code = Number(raw.match(/\b(\d{4})\b(?=:)/)?.[1]) || undefined;
+  const status = code ? AI_ERROR_STATUS[code] ?? 502 : 502;
+  let error = raw.replace(/^(?:InferenceUpstreamError\s*)?\[?Ai(?:Gateway)?Error\]?:\s*/, "");
+
+  if (code === 5028) {
+    const model = raw.match(/(@cf\/[^\s`]+) was deprecated/)?.[1];
+    if (model) error = `Model ${model} is no longer available. Please select another model.`;
+  }
+
+  return Response.json({ error, code }, { status });
 }
 
 function unauthorized(): Response {
@@ -385,8 +377,8 @@ async function checkBasicAuth(request: Request, env: Env): Promise<Response | nu
     if (!authConfigured) {
       authConfigured = true;
       console.error(
-        "BASIC_AUTH_USER/BASIC_AUTH_PASSWORD is not set. Set them as Worker secrets " +
-          "(wrangler secret put BASIC_AUTH_PASSWORD) or in .dev.vars. Refusing requests."
+        "BASIC_AUTH_USER/BASIC_AUTH_PASSWORD is not set. Set them in .dev.vars " +
+          "for local development or as Worker secrets before deploying. Refusing requests."
       );
     }
     return Response.json(
@@ -549,12 +541,11 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     return Response.json({ reply, model: modelConfig.id });
 
   } catch (err) {
-    const deprecated = deprecatedModelError(err);
-    if (deprecated) return deprecated;
-    const modelError = modelRequestError(err);
-    if (modelError) return modelError;
-    const billing = billingError(err);
-    if (billing) return billing;
+    const aiError = aiErrorResponse(err);
+    if (aiError) {
+      console.error("Chat error:", err);
+      return aiError;
+    }
     console.error("Chat error:", err);
     return Response.json({ error: "An error occurred while processing your request" }, { status: 500 });
   }
@@ -649,12 +640,11 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
     return Response.json({ result: raw }, { status: 200 });
 
   } catch (err) {
-    const deprecated = deprecatedModelError(err);
-    if (deprecated) return deprecated;
-    const modelError = modelRequestError(err);
-    if (modelError) return modelError;
-    const billing = billingError(err);
-    if (billing) return billing;
+    const aiError = aiErrorResponse(err);
+    if (aiError) {
+      console.error("Image generation error:", err);
+      return aiError;
+    }
     console.error("Image generation error:", err);
     return Response.json({ error: "An error occurred while generating the image" }, { status: 500 });
   }
