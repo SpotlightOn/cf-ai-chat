@@ -58,7 +58,7 @@ pnpm build
 pnpm deploy
 ```
 
-`cf` reads `cloudflare.config.ts`; the old `wrangler.jsonc` is ignored and can be deleted after the first successful `cf deploy`.
+`cf` reads `cloudflare.config.ts`.
 
 ## Project Structure
 
