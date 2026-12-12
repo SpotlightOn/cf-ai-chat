@@ -4,11 +4,10 @@
   "version": "1.0.1",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
+    "dev": "cf dev",
+    "build": "tsc -b && cf build",
     "lint": "tsc -b --noEmit",
-    "preview": "vite preview",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "cf deploy"
   },
   "dependencies": {
     "react": "^19.3.1",
@@ -17,11 +16,12 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.70.1",
+    "@cloudflare/vite-plugin": "^2.0.3",
     "@cloudflare/workers-types": "^5.20261124.2",
     "@types/react": "^19.3.1",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "cf": "^1.1.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
     "wrangler": "^4.168.0"
