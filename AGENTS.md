@@ -1,5 +1,21 @@
 # Project rules
 
+## Git workflow
+
+- One feature is one branch and one pull request. The local branch name and the PR branch
+  name are the same; never rename a branch while a PR points at it.
+- Never stack a branch on another branch, and say so before any branch manoeuvre.
+- Do not create a branch unasked. Work on the branch that is checked out.
+- Commit only when the owner asks. One topic per commit; a README change and a code
+  change never share a commit. Report one line per commit so each diff can be reviewed
+  on its own.
+- Fixups and history rewrites only while nothing is pushed. State the plan and wait
+  before a rewrite, a rename or a branch reset.
+- Never push (the owner's global rule). Hand over the command or ask for approval.
+- After a merge, delete the merged branch.
+- A problem that is found but not fixed at once is written down (TODO at the code line, or
+  an entry in `docs/known-issues.md` when that file exists), never left only in the chat.
+
 ## Never start the dev server
 
 - Do not run `cf dev` (or `vite`, `wrangler dev`) yourself, in the foreground or in the
